@@ -484,6 +484,10 @@
         </div>
         <div class="dots" id="discWeek" style="margin:12px 0 4px"></div>
         <div id="habitList" style="margin-top:8px"></div>
+        <div id="habitError" class="hidden" role="alert">
+          <p>Не удалось сохранить привычку. Проверь связь и попробуй ещё раз.</p>
+          <button class="btn btn-soft" onclick="saveHabit(failedHabit)">Повторить</button>
+        </div>
         <div class="disc-praise hidden" id="discPraise"></div>
       </div>
       <button class="btn btn-soft" onclick="go('home')">На главный экран</button>
@@ -514,7 +518,8 @@
         <div class="word-prompt">Какое слово или мысль ты берёшь с собой сегодня?</div>
         <input id="wordInput" class="word-input" type="text" maxlength="40" placeholder="твоё слово…" />
         <textarea id="wordNoteInput" class="word-note-input" maxlength="200" rows="2" placeholder="короткая мысль к нему — по желанию"></textarea>
-        <button class="btn btn-primary" onclick="saveWord()">Сохранить</button>
+        <button id="wordSubmit" class="btn btn-primary" onclick="saveWord()">Сохранить</button>
+        <div id="wordError" class="word-saved hidden" role="alert">Не удалось сохранить. Слово и заметка остались в форме.</div>
         <div id="wordSaved" class="word-saved hidden">Сохранено ✓</div>
       </div>
       <button class="btn btn-soft" onclick="go('home')">На главный экран</button>
@@ -2100,29 +2105,41 @@
       for (var i = 0; i < entries.length; i++) if (entries[i].date === t) todayEntry = entries[i];
       loadVariants();
       loadRazbor();
-      loadHabits();
-      loadWords();
-      cb();
+      Promise.all([loadHabits(), loadWords()]).then(cb);
     }
 
     // ---------- Дисциплина: трекер привычек ----------
-    function loadHabits() {
-      var cs = tg && tg.CloudStorage && typeof tg.CloudStorage.getItem === 'function' ? tg.CloudStorage : null;
-      if (!cs) { habitData = {}; return; }
-      try {
-        cs.getItem(HABITS_KEY, function (err, val) {
-          if (!err && val) { try { habitData = JSON.parse(val) || {}; } catch (e) { habitData = {}; } }
-        });
-      } catch (e) {}
+    var habitsReady = false, wordsReady = false;
+    var habitBusy = false, wordBusy = false, wordFailed = false;
+    var failedHabit = null, wordDate = null;
+
+    async function readMap(key) {
+      var raw = await storageCall(tg.CloudStorage, 'getItem', [key]);
+      var map = raw ? JSON.parse(raw) : {};
+      if (!map || Array.isArray(map) || typeof map !== 'object') throw new Error('Invalid map');
+      return map;
     }
-    function persistHabits() {
+
+    async function writeMap(key, map) {
       if (isDemo) return;
-      var cs = tg && tg.CloudStorage && typeof tg.CloudStorage.setItem === 'function' ? tg.CloudStorage : null;
-      if (!cs) return;
-      try { cs.setItem(HABITS_KEY, JSON.stringify(habitData), function () {}); } catch (e) {}
+      var ok = await storageCall(tg.CloudStorage, 'setItem', [key, JSON.stringify(map)]);
+      if (ok !== true) throw new Error('Write rejected');
+    }
+
+    async function loadHabits() {
+      try {
+        habitData = isDemo ? {} : await readMap(HABITS_KEY);
+        habitsReady = true;
+      } catch (error) { habitsReady = false; }
     }
     function habitsFor(dateStr) { return habitData[dateStr] || {}; }
-    function openDiscipline() { renderDiscipline(); go('discipline'); }
+    async function openDiscipline() {
+      if (!diaryReady) { showNotice('Данные загружаются. Попробуй ещё раз.'); return; }
+      if (!habitsReady) await loadHabits();
+      if (!habitsReady) { showNotice('Не удалось загрузить привычки. Открой трекер ещё раз.'); return; }
+      renderDiscipline();
+      go('discipline');
+    }
     function renderDiscipline() {
       var disc = (DATA && DATA.discipline) || { intro: '', habits: [] };
       document.getElementById('discIntro').textContent = disc.intro || '';
@@ -2184,13 +2201,40 @@
       return streak;
     }
     function toggleHabit(id) {
-      var t = today();
-      if (!habitData[t]) habitData[t] = {};
-      if (habitData[t][id]) { delete habitData[t][id]; }
-      else { habitData[t][id] = true; }
-      persistHabits();
+      if (habitBusy || !habitsReady) return;
+      var date = today();
+      saveHabit({ date: date, id: id, done: !habitsFor(date)[id] });
+    }
+
+    async function saveHabit(change) {
+      if (!change || habitBusy) return;
+      habitBusy = true;
+      failedHabit = null;
+      var errorBox = document.getElementById('habitError');
+      errorBox.classList.add('hidden');
+      var previous = habitData;
+      function applyChange(map) {
+        var day = Object.assign({}, map[change.date]);
+        if (change.done) day[change.id] = true;
+        else delete day[change.id];
+        return Object.assign({}, map, { [change.date]: day });
+      }
+      habitData = applyChange(previous);
       renderDiscipline();
-      try { if (tg && tg.HapticFeedback) tg.HapticFeedback.selectionChanged(); } catch (e) {}
+      try {
+        if (!isDemo) previous = await readMap(HABITS_KEY);
+        var next = applyChange(previous);
+        await writeMap(HABITS_KEY, next);
+        habitData = next;
+        haptic();
+      } catch (error) {
+        habitData = previous;
+        failedHabit = change;
+        errorBox.classList.remove('hidden');
+      } finally {
+        habitBusy = false;
+        renderDiscipline();
+      }
     }
 
     // ---------- Ротация вариантов тем ----------
@@ -2295,21 +2339,12 @@
     }
 
     // ---------- Слова дня: хранение ----------
-    function loadWords() {
-      var cs = tg && tg.CloudStorage && typeof tg.CloudStorage.getItem === 'function' ? tg.CloudStorage : null;
-      if (!cs) { wordData = demoWords(); return; } // вне Telegram — демо для предпросмотра
+    async function loadWords() {
       try {
-        cs.getItem(WORDS_KEY, function (err, val) {
-          if (!err && val) { try { wordData = JSON.parse(val) || {}; } catch (e) { wordData = {}; } }
-          try { updateWordHome(); } catch (e) {}
-        });
-      } catch (e) {}
-    }
-    function persistWords() {
-      if (isDemo) return;
-      var cs = tg && tg.CloudStorage && typeof tg.CloudStorage.setItem === 'function' ? tg.CloudStorage : null;
-      if (!cs) return;
-      try { cs.setItem(WORDS_KEY, JSON.stringify(wordData), function () {}); } catch (e) {}
+        wordData = isDemo ? demoWords() : await readMap(WORDS_KEY);
+        wordsReady = true;
+        updateWordHome();
+      } catch (error) { wordsReady = false; }
     }
     function demoWords() {
       var samples = ['Опора', 'Довольно', 'Мягче', 'Своё', 'Тише', 'Благодарность'];
@@ -2665,24 +2700,50 @@
     }
 
     // ---------- Слово / мысль дня (пишет пользователь) ----------
-    function openWord() {
-      var cur = wordData[today()] || null;
-      document.getElementById('wordInput').value = cur ? (cur.word || '') : '';
-      document.getElementById('wordNoteInput').value = cur ? (cur.note || '') : '';
+    async function openWord() {
+      if (!diaryReady) { showNotice('Данные загружаются. Попробуй ещё раз.'); return; }
+      if (!wordsReady) await loadWords();
+      if (!wordsReady) { showNotice('Не удалось загрузить слово дня. Открой форму ещё раз.'); return; }
+      if (!wordFailed && !wordBusy) {
+        wordDate = today();
+        var cur = wordData[wordDate] || {};
+        document.getElementById('wordInput').value = cur.word || '';
+        document.getElementById('wordNoteInput').value = cur.note || '';
+      }
       document.getElementById('wordSaved').classList.add('hidden');
       go('word');
-      setTimeout(function () { try { document.getElementById('wordInput').focus(); } catch (e) {} }, 200);
+      document.getElementById('wordInput').focus();
     }
-    function saveWord() {
-      var w = document.getElementById('wordInput').value.trim();
-      var note = document.getElementById('wordNoteInput').value.trim();
-      if (!w) { try { document.getElementById('wordInput').focus(); } catch (e) {} return; }
-      wordData[today()] = { word: w, note: note };
-      persistWords();
-      haptic();
-      updateWordHome();
-      document.getElementById('wordSaved').classList.remove('hidden');
-      setTimeout(function () { go('home'); }, 650);
+    async function saveWord() {
+      if (wordBusy || !wordsReady) return;
+      var input = document.getElementById('wordInput');
+      var note = document.getElementById('wordNoteInput');
+      var button = document.getElementById('wordSubmit');
+      var errorBox = document.getElementById('wordError');
+      var saved = document.getElementById('wordSaved');
+      var word = input.value.trim();
+      if (!word) { input.focus(); return; }
+      wordBusy = input.disabled = note.disabled = button.disabled = true;
+      button.textContent = 'Сохраняем…';
+      errorBox.classList.add('hidden');
+      saved.classList.add('hidden');
+      try {
+        var map = isDemo ? Object.assign({}, wordData) : await readMap(WORDS_KEY);
+        map[wordDate] = { word: word, note: note.value.trim() };
+        await writeMap(WORDS_KEY, map);
+        wordData = map;
+        wordFailed = false;
+        updateWordHome();
+        haptic();
+        saved.classList.remove('hidden');
+        if (document.getElementById('view-word').classList.contains('active')) go('home');
+      } catch (error) {
+        wordFailed = true;
+        errorBox.classList.remove('hidden');
+      } finally {
+        wordBusy = input.disabled = note.disabled = button.disabled = false;
+        button.textContent = wordFailed ? 'Повторить' : 'Сохранить';
+      }
     }
     function updateWordHome() {
       var el = document.getElementById('wordHomeTitle');

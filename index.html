@@ -2004,10 +2004,11 @@
     var entries = [];       // все отметки (источник правды)
     var isDemo = true;      // true = демо-данные (нет сохранения), false = реальные отметки пользователя
     var diaryReady = false;
-    var loadedDiary = null;
+    var diaryReadable = false;
     var savingMark = false;
     var diaryReadError = 'Не удалось прочитать дневник. Открой приложение заново, чтобы добавить отметку.';
     var STORAGE_KEY = 'baro_entries';
+    var MARK_PREFIX = 'baro_mark_';
     var VARIANTS_KEY = 'baro_variants';
     var variantState = {}; // themeId -> индекс последнего показанного варианта
     var RAZBOR_KEY = 'baro_razbor';
@@ -2045,25 +2046,51 @@
         return;
       }
       isDemo = false;
-      try {
-        tg.CloudStorage.getItem(STORAGE_KEY, function (err, raw) {
-          if (!err) {
-            try {
-              var parsed = raw ? JSON.parse(raw) : [];
-              if (!Array.isArray(parsed) || !parsed.every(function (entry) {
-                return entry && typeof entry.date === 'string';
-              })) throw new Error('Invalid entries');
-              entries = parsed;
-              loadedDiary = raw || '';
-            } catch (e) { loadedDiary = null; }
-          }
-          if (loadedDiary === null) showNotice(diaryReadError);
-          afterInit(cb);
-        });
-      } catch (e) {
+      readDiary(tg.CloudStorage).then(function (history) {
+        entries = history;
+        diaryReadable = true;
+      }).catch(function () {
+        diaryReadable = false;
         showNotice(diaryReadError);
-        afterInit(cb);
+      }).then(function () { afterInit(cb); });
+    }
+
+    function storageCall(store, method, args) {
+      return new Promise(function (resolve, reject) {
+        var timer = setTimeout(function () { reject(new Error('Storage timeout')); }, 15000);
+        try {
+          store[method].apply(store, args.concat(function (error, value) {
+            clearTimeout(timer);
+            if (error) reject(new Error('Storage error'));
+            else resolve(value);
+          }));
+        } catch (error) {
+          clearTimeout(timer);
+          reject(error);
+        }
+      });
+    }
+
+    async function readDiary(store) {
+      var keys = await storageCall(store, 'getKeys', []);
+      var raw = await storageCall(store, 'getItem', [STORAGE_KEY]);
+      var history = raw ? JSON.parse(raw) : [];
+      function valid(entry) { return entry && typeof entry.date === 'string'; }
+      if (!Array.isArray(history) || !history.every(valid)) throw new Error('Invalid diary');
+      var marks = keys.filter(function (key) { return key.indexOf(MARK_PREFIX) === 0; }).sort();
+      for (var i = 0; i < marks.length; i += 32) {
+        var batch = marks.slice(i, i + 32);
+        var values = await storageCall(store, 'getItems', [batch]);
+        batch.forEach(function (key) {
+          var entry = JSON.parse(values[key]);
+          if (!valid(entry)) throw new Error('Invalid mark');
+          history.push(entry);
+        });
       }
+      if (marks.length) history.sort(function (a, b) {
+        return a.date.localeCompare(b.date) || (a.ts || 0) - (b.ts || 0);
+      });
+      return history;
     }
 
     function afterInit(cb) {
@@ -2246,39 +2273,7 @@
 
     function saveMark(entry, done) {
       if (isDemo) { done(); return; }
-      if (loadedDiary === null) { done(diaryReadError); return; }
-      var next = JSON.stringify(entries.concat([entry]));
-      if (next.length > 4096) {
-        done('Дневник достиг лимита хранения. Новая отметка не записана. Предыдущие отметки сохранены.');
-        return;
-      }
-      var saveError = 'Сохранение не подтвердилось. Открой приложение заново и проверь последнюю отметку.';
-      var finished = false;
-      var timer = setTimeout(function () { complete(saveError); }, 15000);
-      function complete(error) {
-        if (finished) return;
-        finished = true;
-        clearTimeout(timer);
-        if (error) loadedDiary = null;
-        done(error);
-      }
-      try {
-        tg.CloudStorage.getItem(STORAGE_KEY, function (err, current) {
-          if (finished) return;
-          if (err || (current || '') !== loadedDiary) {
-            complete('Не удалось подтвердить актуальность истории. Открой приложение заново.');
-            return;
-          }
-          try {
-            tg.CloudStorage.setItem(STORAGE_KEY, next, function (writeErr, saved) {
-              if (finished) return;
-              if (writeErr || saved !== true) { complete(saveError); return; }
-              loadedDiary = next;
-              complete();
-            });
-          } catch (e) { complete(saveError); }
-        });
-      } catch (e) { complete(saveError); }
+      done('Дневник открыт для просмотра. Добавление отметок временно приостановлено.');
     }
 
     // ---------- Слова дня: хранение ----------
@@ -2436,7 +2431,7 @@
 
     function startMark() {
       if (!diaryReady) { showNotice('Дневник загружается. Попробуй ещё раз через несколько секунд.'); return; }
-      if (!isDemo && loadedDiary === null) { showNotice(diaryReadError); return; }
+      if (!isDemo && !diaryReadable) { showNotice(diaryReadError); return; }
       pick = { stateId: null, themeId: null };
       var b = document.getElementById('confirmMark');
       b.disabled = true; b.style.opacity = '.5';

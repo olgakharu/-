@@ -234,7 +234,7 @@
       <p id="appSub">Загляни внутрь за 30 секунд</p>
     </div>
 
-    <div id="notice" class="notice hidden"></div>
+    <div id="notice" role="status" class="notice hidden"></div>
 
     <!-- ============ HOME ============ -->
     <div id="view-home" class="view active">
@@ -2003,6 +2003,10 @@
     var todayEntry = null; // сегодняшняя отметка
     var entries = [];       // все отметки (источник правды)
     var isDemo = true;      // true = демо-данные (нет сохранения), false = реальные отметки пользователя
+    var diaryReady = false;
+    var loadedDiary = null;
+    var savingMark = false;
+    var diaryReadError = 'Не удалось прочитать дневник. Открой приложение заново, чтобы добавить отметку.';
     var STORAGE_KEY = 'baro_entries';
     var VARIANTS_KEY = 'baro_variants';
     var variantState = {}; // themeId -> индекс последнего показанного варианта
@@ -2034,28 +2038,36 @@
     // В Telegram (CloudStorage доступен) — реальные сохранённые отметки, начинаем с пустого.
     // Вне Telegram (превью/браузер) — демо-данные, чтобы экран был живым.
     function initEntries(cb) {
-      var cs = tg && tg.CloudStorage && typeof tg.CloudStorage.getItem === 'function' ? tg.CloudStorage : null;
-      if (cs) {
-        try {
-          cs.getItem(STORAGE_KEY, function (err, val) {
-            if (!err) {
-              isDemo = false;
-              try { entries = val ? (JSON.parse(val) || []) : []; } catch (e) { entries = []; }
-            } else {
-              isDemo = true;
-              entries = (DATA.demoEntries || []).slice();
-            }
-            afterInit(cb);
-          });
-          return;
-        } catch (e) {}
+      if (!tg || (!tg.initData && (!tg.platform || tg.platform === 'unknown'))) {
+        isDemo = true;
+        entries = (DATA.demoEntries || []).slice();
+        afterInit(cb);
+        return;
       }
-      isDemo = true;
-      entries = (DATA.demoEntries || []).slice();
-      afterInit(cb);
+      isDemo = false;
+      try {
+        tg.CloudStorage.getItem(STORAGE_KEY, function (err, raw) {
+          if (!err) {
+            try {
+              var parsed = raw ? JSON.parse(raw) : [];
+              if (!Array.isArray(parsed) || !parsed.every(function (entry) {
+                return entry && typeof entry.date === 'string';
+              })) throw new Error('Invalid entries');
+              entries = parsed;
+              loadedDiary = raw || '';
+            } catch (e) { loadedDiary = null; }
+          }
+          if (loadedDiary === null) showNotice(diaryReadError);
+          afterInit(cb);
+        });
+      } catch (e) {
+        showNotice(diaryReadError);
+        afterInit(cb);
+      }
     }
 
     function afterInit(cb) {
+      diaryReady = true;
       var t = today();
       todayEntry = null;
       for (var i = 0; i < entries.length; i++) if (entries[i].date === t) todayEntry = entries[i];
@@ -2232,11 +2244,41 @@
       } catch (e) {}
     }
 
-    function persistEntries() {
-      if (isDemo) return; // демо-режим не сохраняем
-      var cs = tg && tg.CloudStorage && typeof tg.CloudStorage.setItem === 'function' ? tg.CloudStorage : null;
-      if (!cs) return;
-      try { cs.setItem(STORAGE_KEY, JSON.stringify(entries), function () {}); } catch (e) {}
+    function saveMark(entry, done) {
+      if (isDemo) { done(); return; }
+      if (loadedDiary === null) { done(diaryReadError); return; }
+      var next = JSON.stringify(entries.concat([entry]));
+      if (next.length > 4096) {
+        done('Дневник достиг лимита хранения. Новая отметка не записана. Предыдущие отметки сохранены.');
+        return;
+      }
+      var saveError = 'Сохранение не подтвердилось. Открой приложение заново и проверь последнюю отметку.';
+      var finished = false;
+      var timer = setTimeout(function () { complete(saveError); }, 15000);
+      function complete(error) {
+        if (finished) return;
+        finished = true;
+        clearTimeout(timer);
+        if (error) loadedDiary = null;
+        done(error);
+      }
+      try {
+        tg.CloudStorage.getItem(STORAGE_KEY, function (err, current) {
+          if (finished) return;
+          if (err || (current || '') !== loadedDiary) {
+            complete('Не удалось подтвердить актуальность истории. Открой приложение заново.');
+            return;
+          }
+          try {
+            tg.CloudStorage.setItem(STORAGE_KEY, next, function (writeErr, saved) {
+              if (finished) return;
+              if (writeErr || saved !== true) { complete(saveError); return; }
+              loadedDiary = next;
+              complete();
+            });
+          } catch (e) { complete(saveError); }
+        });
+      } catch (e) { complete(saveError); }
     }
 
     // ---------- Слова дня: хранение ----------
@@ -2374,6 +2416,7 @@
         el.className = 'chip' + (pick.themeId === t.id ? ' sel' : '');
         el.innerHTML = '<span class="em">' + t.emoji + '</span><span>' + esc(t.label) + '</span>';
         el.onclick = function () {
+          if (savingMark) return;
           pick.themeId = t.id; renderThemeGrid();
           var b = document.getElementById('confirmMark');
           b.disabled = false; b.style.opacity = '1';
@@ -2384,6 +2427,7 @@
 
     // ---------- Навигация ----------
     function go(name) {
+      if (savingMark) return;
       var views = document.querySelectorAll('.view');
       for (var i = 0; i < views.length; i++) views[i].classList.remove('active');
       document.getElementById('view-' + name).classList.add('active');
@@ -2391,6 +2435,8 @@
     }
 
     function startMark() {
+      if (!diaryReady) { showNotice('Дневник загружается. Попробуй ещё раз через несколько секунд.'); return; }
+      if (!isDemo && loadedDiary === null) { showNotice(diaryReadError); return; }
       pick = { stateId: null, themeId: null };
       var b = document.getElementById('confirmMark');
       b.disabled = true; b.style.opacity = '.5';
@@ -2399,13 +2445,25 @@
     }
 
     function finishMark() {
-      if (!pick.stateId || !pick.themeId) return;
-      var t = today();
-      todayEntry = { date: t, stateId: pick.stateId, themeId: pick.themeId, ts: Date.now() };
-      // несколько отметок в день разрешены — просто добавляем
-      entries.push(todayEntry);
-      persistEntries();
-      sendEvent(pick.stateId, pick.themeId);
+      if (savingMark || !pick.stateId || !pick.themeId) return;
+      var entry = { date: today(), stateId: pick.stateId, themeId: pick.themeId, ts: Date.now() };
+      var button = document.getElementById('confirmMark');
+      savingMark = true;
+      button.disabled = true;
+      button.textContent = 'Сохраняем…';
+      saveMark(entry, function (error) {
+        savingMark = false;
+        button.disabled = false;
+        button.textContent = 'Получить практику';
+        if (error) { showNotice(error); return; }
+        todayEntry = entry;
+        entries.push(entry);
+        sendEvent(entry.stateId, entry.themeId);
+        showMarkResult();
+      });
+    }
+
+    function showMarkResult() {
       var sp = (DATA.statePractices && DATA.statePractices[pick.stateId]) || null;
       var st = byId(DATA.states, pick.stateId);
       document.getElementById('resEmo').textContent = st ? st.emoji : '🌿';

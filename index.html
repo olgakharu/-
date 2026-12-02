@@ -206,6 +206,7 @@
 
     /* views */
     .view { display: none; animation: fade .25s ease; }
+    .summary-pending > .card { display: none; }
     .view.active { display: block; }
     @keyframes fade { from { opacity: 0; transform: translateY(6px); } to { opacity: 1; transform: none; } }
 
@@ -356,6 +357,7 @@
         <button class="back" onclick="go('home')">‹</button>
         <h2>Итог дня</h2>
       </div>
+      <p id="dayStatus" class="practice-text hidden" role="status"></p>
       <div class="card">
         <div class="label">Сегодня</div>
         <div id="daySummary" class="practice-text"></div>
@@ -382,6 +384,7 @@
         <button class="back" onclick="go('home')">‹</button>
         <h2>Итог недели</h2>
       </div>
+      <p id="weekStatus" class="practice-text hidden" role="status"></p>
 
       <div class="card">
         <div class="label">Твоя неделя</div>
@@ -2015,6 +2018,7 @@
     var todayEntry = null; // сегодняшняя отметка
     var entries = [];       // все отметки (источник правды)
     var isDemo = true;      // true = демо-данные (нет сохранения), false = реальные отметки пользователя
+    var weekReady = false;
     var diaryReady = false;
     var diaryReadable = false;
     var savingMark = false;
@@ -2110,9 +2114,12 @@
       var t = today();
       todayEntry = null;
       for (var i = 0; i < entries.length; i++) if (entries[i].date === t) todayEntry = entries[i];
-      loadVariants();
-      loadRazbor();
-      Promise.all([loadHabits(), loadWords()]).then(cb);
+      if (document.getElementById('view-day').classList.contains('active')) openDaySummary();
+      var weeklyData = Promise.all([loadWords(), loadVariants(), loadRazbor()]).then(function () {
+        weekReady = true;
+        if (document.getElementById('view-week').classList.contains('active')) openWeekSummary();
+      });
+      Promise.all([loadHabits(), weeklyData]).then(cb);
     }
 
     // ---------- Дисциплина: трекер привычек ----------
@@ -2245,14 +2252,9 @@
     }
 
     // ---------- Ротация вариантов тем ----------
-    function loadVariants() {
-      var cs = tg && tg.CloudStorage && typeof tg.CloudStorage.getItem === 'function' ? tg.CloudStorage : null;
-      if (!cs) return;
-      try {
-        cs.getItem(VARIANTS_KEY, function (err, val) {
-          if (!err && val) { try { variantState = JSON.parse(val) || {}; } catch (e) {} }
-        });
-      } catch (e) {}
+    async function loadVariants() {
+      if (isDemo) return;
+      try { variantState = await readMap(VARIANTS_KEY); } catch (error) {}
     }
     function persistVariants() {
       if (isDemo) return;
@@ -2284,10 +2286,9 @@
     }
 
     // ---------- Недельный разбор ----------
-    function loadRazbor() {
-      var cs = tg && tg.CloudStorage && typeof tg.CloudStorage.getItem === 'function' ? tg.CloudStorage : null;
-      if (!cs) return;
-      try { cs.getItem(RAZBOR_KEY, function (err, val) { if (!err && val) lastRazborDate = val; }); } catch (e) {}
+    async function loadRazbor() {
+      if (isDemo) return;
+      try { lastRazborDate = await storageCall(tg.CloudStorage, 'getItem', [RAZBOR_KEY]); } catch (error) {}
     }
     function persistRazbor() {
       if (isDemo) return;
@@ -2295,10 +2296,10 @@
       if (!cs) return;
       try { cs.setItem(RAZBOR_KEY, lastRazborDate, function () {}); } catch (e) {}
     }
-    function firstEntryDate() {
+    function firstEntryDate(end) {
       if (!entries || !entries.length) return null;
       var m = null;
-      for (var i = 0; i < entries.length; i++) if (m === null || entries[i].date < m) m = entries[i].date;
+      for (var i = 0; i < entries.length; i++) if (entries[i].date <= end && (m === null || entries[i].date < m)) m = entries[i].date;
       return m;
     }
     function daysDiff(a, b) {
@@ -2378,9 +2379,11 @@
     }
     function weekEntries() {
       // все отметки за последние 7 календарных дней (может быть несколько в день)
-      var d = new Date(); d.setDate(d.getDate() - 6);
+      var d = new Date();
+      var end = fmtDate(d);
+      d.setDate(d.getDate() - 6);
       var cut = fmtDate(d);
-      return entries.filter(function (e) { return e.date >= cut; });
+      return entries.filter(function (e) { return e.date >= cut && e.date <= end; });
     }
     function todayEntries() {
       var t = today();
@@ -2551,7 +2554,19 @@
     }
 
     // ---------- Итог дня (открывается вечером) ----------
+    function showSummary(name, ready) {
+      go(name);
+      var status = document.getElementById(name + 'Status');
+      var message = '';
+      if (diaryReady && !isDemo && !diaryReadable) message = 'Не удалось загрузить дневник. Открой приложение заново.';
+      else if (!ready) message = 'Загружаем записи…';
+      document.getElementById('view-' + name).classList.toggle('summary-pending', !!message);
+      status.textContent = message;
+      status.classList.toggle('hidden', !message);
+      return !message;
+    }
     function openDaySummary() {
+      if (!showSummary('day', diaryReady)) return;
       var te = todayEntries();
       var dayEl = document.getElementById('daySummary');
       var dlock = document.getElementById('dayLock');
@@ -2593,11 +2608,11 @@
         rc.classList.add('hidden');
       }
 
-      go('day');
     }
 
     // ---------- Итог недели (разбор темы раз в 7 дней) ----------
     function openWeekSummary() {
+      if (!showSummary('week', weekReady)) return;
       var entries = weekEntries();
 
       // Неделя: преобладающее состояние и самая напряжённая тема
@@ -2613,8 +2628,8 @@
       // Недельный разбор открывается раз в 7 дней
       var block = document.getElementById('razborBlock');
       var lock = document.getElementById('razborLock');
-      var first = firstEntryDate();
       var t0 = today();
+      var first = firstEntryDate(t0);
       var ref = lastRazborDate || first;
       var shownToday = (lastRazborDate === t0);
       var unlocked = false;
@@ -2678,7 +2693,6 @@
         wrap.innerHTML = any ? out : '<div class="ww-empty">Здесь соберутся слова, которые ты запишешь в «Слове дня» за неделю.</div>';
       }
 
-      go('week');
     }
 
     // ---------- Внешние ссылки через Telegram ----------

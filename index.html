@@ -519,6 +519,13 @@
         <input id="wordInput" class="word-input" type="text" maxlength="40" placeholder="твоё слово…" />
         <textarea id="wordNoteInput" class="word-note-input" maxlength="200" rows="2" placeholder="короткая мысль к нему — по желанию"></textarea>
         <button id="wordSubmit" class="btn btn-primary" onclick="saveWord()">Сохранить</button>
+        <button id="wordDelete" class="btn btn-ghost hidden" onclick="confirmWordDeletion()">Удалить слово и заметку</button>
+        <dialog id="wordDeleteDialog" aria-labelledby="wordDeleteQuestion">
+          <p id="wordDeleteQuestion"></p>
+          <button class="btn btn-soft" autofocus onclick="document.getElementById('wordDeleteDialog').close()">Отмена</button>
+          <button class="btn btn-primary" onclick="deleteWord()">Удалить</button>
+        </dialog>
+        <div id="wordDeleteStatus" class="word-saved" role="status"></div>
         <div id="wordError" class="word-saved hidden" role="alert">Не удалось сохранить. Слово и заметка остались в форме.</div>
         <div id="wordSaved" class="word-saved hidden">Сохранено ✓</div>
       </div>
@@ -2711,8 +2718,56 @@
         document.getElementById('wordNoteInput').value = cur.note || '';
       }
       document.getElementById('wordSaved').classList.add('hidden');
+      document.getElementById('wordDelete').classList.toggle('hidden', !wordData[wordDate]);
+      document.getElementById('wordDeleteStatus').textContent = '';
       go('word');
       document.getElementById('wordInput').focus();
+    }
+    function confirmWordDeletion() {
+      if (wordBusy || !wordData[wordDate]) return;
+      document.getElementById('wordDeleteQuestion').textContent =
+        'Удалить слово «' + wordData[wordDate].word + '» и заметку за ' + wordDate.split('-').reverse().join('.') + '?';
+      document.getElementById('wordDeleteDialog').showModal();
+    }
+    async function deleteWord() {
+      var dialog = document.getElementById('wordDeleteDialog');
+      if (!dialog.open || wordBusy) return;
+      dialog.close();
+      var date = wordDate;
+      var original = wordData[date];
+      var status = document.getElementById('wordDeleteStatus');
+      var input = document.getElementById('wordInput');
+      var note = document.getElementById('wordNoteInput');
+      var submit = document.getElementById('wordSubmit');
+      var remove = document.getElementById('wordDelete');
+      wordBusy = input.disabled = note.disabled = submit.disabled = remove.disabled = true;
+      status.textContent = 'Удаляем…';
+      try {
+        var map = isDemo ? Object.assign({}, wordData) : await readMap(WORDS_KEY);
+        if (map[date]) {
+          if (JSON.stringify(map[date]) !== JSON.stringify(original)) {
+            wordData = map;
+            wordFailed = false;
+            status.textContent = 'Запись изменилась. Открой форму заново и проверь текст.';
+            remove.classList.add('hidden');
+            return;
+          }
+          delete map[date];
+          await writeMap(WORDS_KEY, map);
+        }
+        wordData = map;
+        wordFailed = false;
+        input.value = note.value = '';
+        remove.classList.add('hidden');
+        document.getElementById('wordError').classList.add('hidden');
+        submit.textContent = 'Сохранить';
+        updateWordHome();
+        status.textContent = 'Слово и заметка удалены.';
+      } catch (error) {
+        status.textContent = 'Удаление не подтвердилось. Попробуй ещё раз.';
+      } finally {
+        wordBusy = input.disabled = note.disabled = submit.disabled = remove.disabled = false;
+      }
     }
     async function saveWord() {
       if (wordBusy || !wordsReady) return;

@@ -246,6 +246,7 @@
     .practice-title { text-align:left; color:var(--gold-soft); }
     .res-aff-text { font:italic 20px/1.45 Georgia,serif; }
     button:focus-visible { outline:2px solid var(--gold-soft); outline-offset:2px; }
+    .club-link { display:block; text-align:center; text-decoration:none; margin:10px 0; }
   </style>
 </head>
 <body>
@@ -369,6 +370,7 @@
         </div>
       </div>
       <button class="btn btn-primary" onclick="openDaySummary()">Посмотреть итог дня</button>
+      <a class="btn btn-ghost club-link" href="https://t.me/ArchitecturaReality_bot" onclick="return openLink(this.href)">Перейти в клуб «Архитектура реальности»</a>
       <button class="btn btn-soft" onclick="go('home')">На главный экран</button>
     </div>
 
@@ -560,6 +562,10 @@
   <script>
     // ---------- Telegram WebApp ----------
     var tg = window.Telegram && window.Telegram.WebApp ? window.Telegram.WebApp : null;
+    // Telegram supplies startapp to the Mini App as tgWebAppStartParam.
+    var entryPoint = new URLSearchParams(location.search).get('tgWebAppStartParam')
+      || (tg && tg.initDataUnsafe && tg.initDataUnsafe.start_param);
+    if (entryPoint === 'barometer') document.querySelector('.brand .kicker').hidden = true;
     if (tg) {
       try { tg.ready(); tg.expand(); } catch (e) {}
     }
